@@ -1,12 +1,9 @@
-"""Araç Gizli Özellik Stüdyosu — Ana Streamlit uygulaması.
-
-Çalıştırma: streamlit run app.py
-Simülasyon modu sayesinde araç bağlı olmadan tüm akış uçtan uca test edilebilir.
-"""
+"""Araç Gizli Özellik Stüdyosu — Ana Streamlit uygulaması."""
 
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -14,7 +11,7 @@ import streamlit as st
 from core import config_manager as cm
 from core import connection
 from core.simulator import VirtualECU
-from core.uds_protocol import MODULE_ADDR, MODULE_LABEL, UDSClient, UDSError
+from core.uds_protocol import MODULE_LABEL, UDSClient, UDSError
 
 st.set_page_config(
     page_title="Araç Gizli Özellik Stüdyosu",
@@ -22,12 +19,9 @@ st.set_page_config(
     layout="wide",
 )
 
-DTC_MODULES = ["BCM", "IPC", "PCM"]  # Arıza taramasında dolaşılacak modüller
+DTC_MODULES = ["IPC", "BCM", "PCM"]
 
 
-# ---------------------------------------------------------------------------
-# Oturum durumu
-# ---------------------------------------------------------------------------
 def init_state() -> None:
     defaults = {
         "connected": False,
@@ -35,24 +29,45 @@ def init_state() -> None:
         "uds": None,
         "conn_info": {},
         "catalog": cm.load_catalog(),
-        "cfg": None,              # {modül: {DID: [bayt listesi]}}
+        "cfg": None,
+        "alive_modules": [],
+        "ecu_ident": {},
         "backup_path": None,
         "backup_cfg": None,
         "logs": [],
-        "dtcs": None,             # son tarama sonucu (liste) / None = hiç taranmadı
+        "dtcs": None,
         "dtc_scan_time": None,
-        "dtc_recurring": [],      # silme sonrası geri gelen kodlar
+        "dtc_recurring": [],
         "pending_toggle_sync": False,
-        "flash": None,            # (tip, mesaj) tek seferlik bildirim
+        "flash": None,
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
 
 
+ICON_DIR = Path(__file__).resolve().parent / "assets" / "icons"
+
+
+@st.cache_data
+def load_icon_svg(feat_id: str, size: int = 40) -> str | None:
+    """Özelliğin telifsiz SVG ikonunu (Lucide, ISC) okur ve boyutlandırır.
+
+    İkon `stroke="currentColor"` kullandığından sarmalayıcı div'in rengini alır
+    ve açık/koyu temaya uyar.
+    """
+    path = ICON_DIR / f"{feat_id}.svg"
+    if not path.exists():
+        return None
+    svg = path.read_text(encoding="utf-8")
+    return (
+        svg.replace('width="24"', f'width="{size}"')
+        .replace('height="24"', f'height="{size}"')
+    )
+
+
 def log(msg: str) -> None:
     stamp = datetime.now().strftime("%H:%M:%S")
     st.session_state.logs.append(f"[{stamp}] {msg}")
-    # Günlük sınırsız büyümesin
     if len(st.session_state.logs) > 400:
         st.session_state.logs = st.session_state.logs[-400:]
 
@@ -76,43 +91,75 @@ init_state()
 CATALOG = st.session_state.catalog
 FEATURES = CATALOG["features"]
 
-# Toggle durumlarını görünüm (sekme) değişimlerinde koru: Streamlit, bir çalıştırmada
-# render edilmeyen widget'ların state'ini siler. Yeniden atama, state'i kalıcı yapar.
 for _feat in FEATURES:
     _key = f"feat_{_feat['id']}"
     if _key in st.session_state:
         st.session_state[_key] = st.session_state[_key]
 
-# Okuma/yazma/geri yükleme sonrasında toggle'ları gerçek araç durumuyla eşitle.
-# (Widget'lar oluşturulmadan ÖNCE, script'in en başında yapılmalıdır.)
-if st.session_state.pending_toggle_sync and st.session_state.cfg:
+if st.session_state.pending_toggle_sync and st.session_state.cfg is not None:
     for _feat in FEATURES:
-        st.session_state[f"feat_{_feat['id']}"] = cm.feature_enabled(
-            st.session_state.cfg, _feat
-        )
+        if cm.is_feature_available(st.session_state.cfg, _feat):
+            st.session_state[f"feat_{_feat['id']}"] = cm.feature_enabled(
+                st.session_state.cfg, _feat
+            )
     st.session_state.pending_toggle_sync = False
 
 
-# ---------------------------------------------------------------------------
-# Yardımcı akışlar
-# ---------------------------------------------------------------------------
-def read_full_config(uds: UDSClient) -> dict:
-    """Katalogdaki tüm DID'leri araçtan okur ve konfig sözlüğü döndürür."""
+def read_ecu_identification(uds: UDSClient, module: str) -> dict:
+    """Modülden standart ISO 14229 kimlik bilgilerini (VIN, Parça No) okur."""
+    ident = {}
+    for did_hex, label in [("F190", "VIN (Şasi No)"), ("F187", "Parça No"), ("F188", "Yazılım")]:
+        try:
+            raw = uds.read_did(module, int(did_hex, 16))
+            text = raw.decode("ascii", errors="ignore").strip("\x00 ").strip()
+            if text:
+                ident[label] = text
+                log(f"   {module} {label} ({did_hex}): {text}")
+        except UDSError:
+            continue
+    return ident
+
+
+def _read_block(uds: UDSClient, module: str, did_hex: str, service: str) -> list[int]:
+    """Servise göre blok okur: 21 = ReadDataByLocalIdentifier, 22 = ReadDataByIdentifier."""
+    if service == "21":
+        return list(uds.read_local_id(module, int(did_hex, 16) & 0xFF))
+    return list(uds.read_did(module, int(did_hex, 16)))
+
+
+def read_full_config(uds: UDSClient) -> tuple[dict, list[str]]:
+    """Katalogdaki her benzersiz (modül, blok) adresini okur."""
     cfg: dict = {}
-    for module, did_hex in cm.unique_dids(CATALOG):
-        data = uds.read_did(module, int(did_hex, 16))
-        cfg.setdefault(module, {})[did_hex] = list(data)
-        log(f"   {module} DID {did_hex} okundu: {cm.hex_bytes(list(data))}")
-    return cfg
+    alive_modules: set[str] = set()
+
+    seen: set[tuple[str, str]] = set()
+    for feat in FEATURES:
+        if not cm.is_mapped(feat):
+            continue  # haritası çıkmamış ayarın bloğu bilinmiyor, okunamaz
+        module, did_hex = feat["module"], feat["did"]
+        service = feat.get("service", "22")
+        if (module, did_hex) in seen:
+            continue
+        seen.add((module, did_hex))
+        try:
+            data = _read_block(uds, module, did_hex, service)
+            cfg.setdefault(module, {})[did_hex] = data
+            alive_modules.add(module)
+            log(f"   ✅ {module} blok {service} {did_hex} okundu: {cm.hex_bytes(data)}")
+        except UDSError as exc:
+            log(f"   ℹ️ {module} blok {service} {did_hex} atlandı: {exc}")
+
+    return cfg, sorted(alive_modules)
 
 
 def do_connect(mode: str, port: str | None, baud: str) -> None:
-    """Seçilen moda göre bağlantı kurar, konfigi okur ve ilk yedeği alır."""
+    """Seçilen moda göre bağlantı kurar, canlı modülleri okur ve ilk yedeği alır."""
     with st.status("Bağlantı kuruluyor...", expanded=True) as status:
         try:
             if mode == "sim":
                 st.write("🧪 Sanal ECU simülatörü başlatılıyor...")
                 transport = VirtualECU(CATALOG, logger=log)
+                transport.connect()
             else:
                 if not port:
                     status.update(label="Port seçilmedi!", state="error")
@@ -131,14 +178,13 @@ def do_connect(mode: str, port: str | None, baud: str) -> None:
                         transport = candidate
                         log(f"ELM327 hazır — {port} @ {b} baud")
                         break
-                    except Exception as exc:  # diğer baudrate denenecek
+                    except Exception as exc:
                         last_err = exc
                 if transport is None:
                     raise connection.ConnectionError_(
                         f"ELM327 başlatılamadı: {last_err}"
                     )
 
-            transport.connect() if mode == "sim" else None
             uds = UDSClient(transport, logger=log)
 
             st.write("⚡ Protokol ve akü voltajı okunuyor (ATRV)...")
@@ -146,17 +192,30 @@ def do_connect(mode: str, port: str | None, baud: str) -> None:
             protocol = transport.protocol_name()
             log(f"Protokol: {protocol} | Akü: {voltage}")
 
-            st.write("📖 Modül konfigürasyonları okunuyor (22 xx xx)...")
-            cfg = read_full_config(uds)
+            st.write("🔎 Canlı modüller ve ECU kimliği taranıyor...")
+            alive_probed = uds.probe_available_modules() if mode == "real" else ["BCM", "IPC"]
+            ecu_ident = {}
+            for mod in alive_probed:
+                ecu_ident.update(read_ecu_identification(uds, mod))
 
-            st.write("💾 Orijinal konfigürasyon yedekleniyor...")
-            backup_path = cm.save_backup(cfg)
-            log(f"Yedek alındı: {backup_path.name}")
+            st.write("📖 GEM konfigürasyon blokları okunuyor (21 xx)...")
+            cfg, alive_from_cfg = read_full_config(uds)
+            all_alive = sorted(set(alive_probed) | set(alive_from_cfg))
+
+            backup_path = None
+            if cfg:
+                st.write("💾 Orijinal konfigürasyon yedekleniyor...")
+                backup_path = cm.save_backup(cfg)
+                log(f"Yedek alındı: {backup_path.name}")
+            else:
+                log("ℹ️ Katalogdaki standart DID'ler bu araçta bulunmadı; DTC tarama/silme aktif.")
 
             st.session_state.update(
                 transport=transport,
                 uds=uds,
                 cfg=cfg,
+                alive_modules=all_alive,
+                ecu_ident=ecu_ident,
                 connected=True,
                 backup_path=backup_path,
                 backup_cfg=cfg,
@@ -165,14 +224,21 @@ def do_connect(mode: str, port: str | None, baud: str) -> None:
                     "port": port,
                     "protocol": protocol,
                     "voltage": voltage,
-                    "modules": [MODULE_LABEL[m] for m, _ in cm.unique_dids(CATALOG)],
+                    "modules": [MODULE_LABEL.get(m, m) for m in all_alive] or ["IPC (720) — Pasif Yanıt"],
                 },
                 pending_toggle_sync=True,
                 dtcs=None,
                 dtc_recurring=[],
             )
             status.update(label="Bağlantı kuruldu ✅", state="complete")
-            flash("success", "Araca bağlanıldı, konfigürasyon okundu ve orijinal yedek alındı.")
+            if cfg:
+                flash("success", "Araca bağlanıldı, aktif modül konfigürasyonu okundu ve yedek alındı.")
+            else:
+                flash(
+                    "info",
+                    "Araca bağlanıldı (MS-CAN 125 kbps). Bu kasada katalogdaki UDS DID adresleri "
+                    "bulunmadı, ancak Arıza Kodları (DTC) tarama ve silme aktif olarak kullanılabilir.",
+                )
             st.rerun()
         except (UDSError, connection.ConnectionError_, Exception) as exc:
             status.update(label="Bağlantı başarısız ❌", state="error")
@@ -191,6 +257,8 @@ def do_disconnect() -> None:
         transport=None,
         uds=None,
         cfg=None,
+        alive_modules=[],
+        ecu_ident={},
         conn_info={},
         dtcs=None,
         dtc_recurring=[],
@@ -202,23 +270,28 @@ def write_changes(changes: list[dict]) -> bool:
     """Onaylanan değişiklikleri araca yazar ve geri okuyarak doğrular."""
     uds: UDSClient = st.session_state.uds
     new_cfg = cm.apply_changes_to_cfg(st.session_state.cfg, changes)
-    dids = sorted({(ch["module"], ch["did"]) for ch in changes})
+    svc = {(ch["module"], ch["did"]): ch["feature"].get("service", "22") for ch in changes}
+    dids = sorted(svc)
     try:
         for module, did_hex in dids:
-            did = int(did_hex, 16)
+            service = svc[(module, did_hex)]
             data = bytes(new_cfg[module][did_hex])
 
             st.write(f"🔐 {module} için güvenlik erişimi (27 01/02)...")
             uds.security_access(module)
 
-            st.write(f"✍️ {module} DID {did_hex} yazılıyor (2E {did_hex} ...)...")
-            uds.write_did(module, did, data)
+            if service == "21":
+                st.write(f"✍️ {module} blok {did_hex} yazılıyor (3B {did_hex[2:]} ...)...")
+                uds.write_local_id(module, int(did_hex, 16) & 0xFF, data)
+                verify = uds.read_local_id(module, int(did_hex, 16) & 0xFF)
+            else:
+                st.write(f"✍️ {module} DID {did_hex} yazılıyor (2E {did_hex} ...)...")
+                uds.write_did(module, int(did_hex, 16), data)
+                verify = uds.read_did(module, int(did_hex, 16))
 
-            st.write(f"🔎 Doğrulama için geri okunuyor (22 {did_hex})...")
-            verify = uds.read_did(module, did)
             if list(verify) != list(data):
                 raise UDSError(
-                    f"{module} DID {did_hex} doğrulaması başarısız! "
+                    f"{module} blok {did_hex} doğrulaması başarısız! "
                     f"Beklenen {cm.hex_bytes(list(data))}, okunan {cm.hex_bytes(list(verify))}"
                 )
             log(f"   Doğrulama OK — {module} {did_hex} = {cm.hex_bytes(list(verify))}")
@@ -232,11 +305,12 @@ def write_changes(changes: list[dict]) -> bool:
 
 
 def scan_dtcs_now() -> list[dict]:
-    """Tüm modülleri tarar ve sonuç listesini oturum durumuna kaydeder."""
+    """Canlı modülleri tarar ve sonuç listesini oturum durumuna kaydeder."""
     uds: UDSClient = st.session_state.uds
     found: list[dict] = []
-    for module in DTC_MODULES:
-        st.write(f"📡 {MODULE_LABEL[module]} taranıyor (19 02 AF)...")
+    targets = st.session_state.alive_modules or DTC_MODULES
+    for module in targets:
+        st.write(f"📡 {MODULE_LABEL[module]} taranıyor...")
         try:
             found.extend(uds.read_dtcs(module))
         except (UDSError, connection.ConnectionError_) as exc:
@@ -258,9 +332,38 @@ def enabled_feature_for_dtc(code: str) -> dict | None:
     return None
 
 
-# ---------------------------------------------------------------------------
-# Onay diyalogları
-# ---------------------------------------------------------------------------
+def render_locked_features() -> None:
+    """Bit adresi henüz çıkarılmamış ayarları kilitli (değiştirilemez) listeler."""
+    locked = [f for f in FEATURES if not cm.is_mapped(f)]
+    if not locked:
+        return
+    st.subheader(f"🗺️ Haritası Çıkmamış Ayarlar ({len(locked)})")
+    st.caption(
+        "Bu ayarların bit adresi (blok/bayt/maske) henüz çıkarılmadı; bu yüzden okunamaz "
+        "ve değiştirilemez. FORScan'de değiştirip anlık görüntü farkıyla haritaya "
+        "eklendikçe yukarıya, açılabilir ayarlar arasına taşınırlar. Gösterilen değer "
+        "FORScan'de en son görülen durumdur (referans)."
+    )
+    cols = st.columns(2)
+    for i, feat in enumerate(locked):
+        with cols[i % 2], st.container(border=True):
+            top_l, top_r = st.columns([4, 1], vertical_alignment="center")
+            with top_l:
+                st.markdown(f"**{feat['name']}**  :gray-badge[🔒 Harita bekleniyor]")
+            with top_r:
+                st.toggle(
+                    "Aktif",
+                    key=f"locked_{feat['id']}",
+                    value=False,
+                    disabled=True,
+                    label_visibility="collapsed",
+                )
+            if feat.get("forscan_value"):
+                st.caption(f"FORScan değeri: `{feat['forscan_value']}`")
+            if feat.get("description"):
+                st.caption(feat["description"])
+
+
 @st.dialog("⚠️ Değişiklik Özeti ve Onay", width="large")
 def confirm_write_dialog(changes: list[dict]) -> None:
     st.markdown(
@@ -326,6 +429,7 @@ def confirm_restore_dialog() -> None:
         desired = {
             feat["id"]: cm.feature_enabled(st.session_state.backup_cfg, feat)
             for feat in FEATURES
+            if cm.is_feature_available(st.session_state.backup_cfg, feat)
         }
         changes = cm.compute_changes(st.session_state.cfg, CATALOG, desired)
         if not changes:
@@ -345,7 +449,7 @@ def confirm_restore_dialog() -> None:
 @st.dialog("🧹 Arıza Kodlarını Temizle")
 def confirm_clear_dtc_dialog() -> None:
     st.markdown(
-        "Tüm modüllere `14 FF FF FF (ClearDiagnosticInformation)` komutu gönderilecek "
+        "Canlı modüllere `14 FF FF FF` / `Mode 04` komutu gönderilecek "
         "ve arıza hafızası silinecek. Ardından sistem otomatik olarak **yeniden tarama** "
         "yapıp sonucu doğrulayacak."
     )
@@ -353,9 +457,10 @@ def confirm_clear_dtc_dialog() -> None:
     col_yes, col_no = st.columns(2)
     if col_yes.button("✅ Evet, Temizle", type="primary", width="stretch"):
         uds: UDSClient = st.session_state.uds
+        targets = st.session_state.alive_modules or DTC_MODULES
         with st.status("Arıza kodları temizleniyor...", expanded=True) as status:
-            for module in DTC_MODULES:
-                st.write(f"🧹 {MODULE_LABEL[module]} siliniyor (14 FF FF FF)...")
+            for module in targets:
+                st.write(f"🧹 {MODULE_LABEL[module]} siliniyor...")
                 try:
                     uds.clear_dtcs(module)
                 except (UDSError, connection.ConnectionError_) as exc:
@@ -382,7 +487,7 @@ def confirm_clear_dtc_dialog() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Kenar çubuğu — Bağlantı ve mod seçimi
+# Kenar çubuğu
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.title(":material/cable: Bağlantı")
@@ -422,14 +527,11 @@ with st.sidebar:
         hw_rain = st.toggle(
             "Yağmur/far sensörü donanımı mevcut",
             key="hw_rain",
-            help="Kapalıyken 'Yağmur Sensörü' özelliği açılırsa araç B10AC arıza kodu üretir.",
         )
         hw_park = st.toggle(
             "Park asistanı donanımı mevcut",
             key="hw_park",
-            help="Kapalıyken 'Park Sensörü Göstergesi' açılırsa araç U0231 arıza kodu üretir.",
         )
-        # Simülatör çalışıyorsa donanım envanterini canlı güncelle
         if isinstance(st.session_state.transport, VirtualECU):
             st.session_state.transport.hardware["rain_sensor"] = hw_rain
             st.session_state.transport.hardware["park_assist"] = hw_park
@@ -445,6 +547,9 @@ with st.sidebar:
             f"**Protokol:** {info.get('protocol', '—')}  \n"
             f"**Akü Voltajı (ATRV):** {info.get('voltage', '—')}"
         )
+        if st.session_state.ecu_ident:
+            for k, v in st.session_state.ecu_ident.items():
+                st.markdown(f"**{k}:** `{v}`")
         st.markdown("**Tespit edilen modüller:**")
         for m in info.get("modules", []):
             st.markdown(f"- `{m}`")
@@ -464,12 +569,15 @@ st.caption(
 
 show_flash()
 
-cfg = st.session_state.cfg
+cfg = st.session_state.cfg or {}
+available_features = [f for f in FEATURES if cm.is_feature_available(cfg, f)]
 active_count = (
-    sum(1 for f in FEATURES if cm.feature_enabled(cfg, f)) if cfg else None
+    sum(1 for f in available_features if cm.feature_enabled(cfg, f))
+    if st.session_state.connected and available_features
+    else None
 )
 desired_now = {
-    f["id"]: st.session_state.get(f"feat_{f['id']}", None) for f in FEATURES
+    f["id"]: st.session_state.get(f"feat_{f['id']}", None) for f in available_features
 }
 pending_changes = (
     cm.compute_changes(
@@ -477,7 +585,7 @@ pending_changes = (
         CATALOG,
         {k: v for k, v in desired_now.items() if v is not None},
     )
-    if cfg
+    if st.session_state.connected and available_features
     else []
 )
 dtcs = st.session_state.dtcs
@@ -498,6 +606,8 @@ with st.container(horizontal=True):
     st.metric(
         "✨ Aktif Gizli Özellik",
         "—" if active_count is None else f"{active_count} / {len(FEATURES)}",
+        delta=None if active_count is None else f"{len(available_features)} haritalı · {active_count} açık",
+        delta_color="off",
         border=True,
     )
     st.metric(
@@ -519,7 +629,6 @@ with st.container(horizontal=True):
         border=True,
     )
 
-# Sekme seçimi (st.tabs rerun'da seçimi koruyamadığı için segmented control kullanıldı)
 nav = st.segmented_control(
     "Görünüm",
     [":material/tune: Gizli Özellikler", ":material/report: Arıza Kodları (DTC)"],
@@ -533,31 +642,39 @@ show_dtc_tab = nav is not None and "Arıza" in nav
 # Sekme 1 — Gizli Özellik Konfigürasyonu
 # ---------------------------------------------------------------------------
 if not show_dtc_tab:
-    if not st.session_state.connected or not cfg:
+    if not st.session_state.connected:
         st.info(
             "Başlamak için sol menüden **Simülasyon Modu** veya **Gerçek Araç** "
             "bağlantısı kurun. Bağlantı sonrası mevcut konfigürasyon otomatik okunur "
             "ve orijinal yedek alınır.",
             icon="👈",
         )
+    elif not available_features:
+        st.warning(
+            "Bağlantı kuruldu ancak GEM konfigürasyon blokları (`21 01` / `21 02`) bu oturumda "
+            "okunamadı. Switch'in MS-CAN konumunda ve kontağın II'de olduğundan emin olun. "
+            "**Arıza Kodları (DTC)** sekmesi yine de kullanılabilir.",
+            icon="ℹ️",
+        )
+        st.divider()
+        render_locked_features()
     else:
-        # Yedek rozeti + geri yükleme
-        with st.container(horizontal=True, vertical_alignment="center"):
-            st.markdown(
-                f":green-badge[✅ Orijinal Yedek Alındı] "
-                f"`{st.session_state.backup_path.name}`"
-            )
-            restore_clicked = st.button(
-                "♻️ Fabrika Ayarlarına Geri Dön (Restore)", key="restore_btn"
-            )
-        if restore_clicked:
-            confirm_restore_dialog()
+        if st.session_state.backup_path:
+            with st.container(horizontal=True, vertical_alignment="center"):
+                st.markdown(
+                    f":green-badge[✅ Orijinal Yedek Alındı] "
+                    f"`{st.session_state.backup_path.name}`"
+                )
+                restore_clicked = st.button(
+                    "♻️ Fabrika Ayarlarına Geri Dön (Restore)", key="restore_btn"
+                )
+            if restore_clicked:
+                confirm_restore_dialog()
 
         st.write("")
 
-        # Özellik kartları — modüle göre gruplu
         for module in ["BCM", "IPC"]:
-            feats = [f for f in FEATURES if f["module"] == module]
+            feats = [f for f in available_features if f["module"] == module]
             if not feats:
                 continue
             st.subheader(MODULE_LABEL[module])
@@ -570,8 +687,23 @@ if not show_dtc_tab:
             cols = st.columns(2)
             for i, feat in enumerate(feats):
                 with cols[i % 2], st.container(border=True):
-                    top_l, top_r = st.columns([4, 1], vertical_alignment="center")
-                    with top_l:
+                    ic_col, mid_col, tog_col = st.columns(
+                        [1, 5, 1], vertical_alignment="center"
+                    )
+                    with ic_col:
+                        svg = load_icon_svg(feat["id"])
+                        if svg:
+                            st.markdown(
+                                f"<div style='text-align:center;color:#3b82f6'>{svg}</div>",
+                                unsafe_allow_html=True,
+                            )
+                        else:
+                            st.markdown(
+                                f"<div style='font-size:2.6rem;line-height:1;text-align:center'>"
+                                f"{feat.get('icon', '⚙️')}</div>",
+                                unsafe_allow_html=True,
+                            )
+                    with mid_col:
                         risk_badge = (
                             ":orange-badge[⚠️ Orta — Donanım Bağımlı]"
                             if feat["risk_level"].startswith("Orta")
@@ -582,7 +714,7 @@ if not show_dtc_tab:
                             ":green-badge[AÇIK]" if current else ":gray-badge[KAPALI]"
                         )
                         st.markdown(f"**{feat['name']}**  {state_badge} {risk_badge}")
-                    with top_r:
+                    with tog_col:
                         st.toggle(
                             "Aktif",
                             key=f"feat_{feat['id']}",
@@ -595,6 +727,9 @@ if not show_dtc_tab:
                     )
                     if feat["hardware_requirement"]:
                         st.caption(f":orange[⚠️ {feat['hardware_requirement']}]")
+
+        st.divider()
+        render_locked_features()
 
         st.divider()
         if pending_changes:
@@ -646,8 +781,8 @@ else:
         dtcs = st.session_state.dtcs
         if dtcs is None:
             st.info(
-                "Henüz tarama yapılmadı. **Arıza Kodlarını Tara** butonuyla tüm "
-                "modülleri (BCM · IPC · PCM) tarayabilirsiniz.",
+                "Henüz tarama yapılmadı. **Arıza Kodlarını Tara** butonuyla "
+                "canlı modülleri tarayabilirsiniz.",
                 icon="🔍",
             )
         elif not dtcs:
@@ -662,7 +797,6 @@ else:
                 f"· Son tarama: {st.session_state.dtc_scan_time}"
             )
 
-            # Akıllı uyarı: silinen kod geri geldiyse ve sebebi açık bir özellikse
             for d in st.session_state.dtc_recurring:
                 feat = enabled_feature_for_dtc(d["code"])
                 if feat:

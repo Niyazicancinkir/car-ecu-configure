@@ -1,0 +1,11 @@
+Bu klasördeki SVG ikonlar Lucide ikon setinden alınmıştır.
+Kaynak: https://lucide.dev  (https://github.com/lucide-icons/lucide)
+Lisans: ISC License — ücretsiz, ticari kullanım dahil serbest, atıf yeterli.
+
+Kullanılan ikonlar:
+  alarm_system.svg          <- siren
+  drive_away_lock.svg       <- lock
+  emergency_brake_flash.svg <- octagon-x
+  triple_turn_signal.svg    <- arrow-left-right
+  auto_headlamp.svg         <- sun
+  follow_me_home.svg        <- house

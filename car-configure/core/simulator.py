@@ -27,11 +27,17 @@ class VirtualECU:
         # Donanım envanteri — kenar çubuğundaki anahtarlarla canlı değiştirilebilir
         self.hardware = {"rain_sensor": False, "park_assist": False}
 
-        # DID (As-Built) bellek haritası: modül adresi -> {DID: bayt dizisi}
-        # Başlangıçta 'Geri Viteste Arka Silecek' (0x04) ve 'Follow-Me-Home' (0x10) açık
-        self.memory: dict[int, dict[int, bytearray]] = {
-            MODULE_ADDR["BCM"]: {0xDE01: bytearray([0x04, 0x10, 0x00, 0x5A, 0x3C])},
-            MODULE_ADDR["IPC"]: {0xDE02: bytearray([0x00, 0x00, 0x20, 0x01, 0x00])},
+        # DID (0x22) bellek haritası — bu kasada kullanılmıyor ama arabirim dursun
+        self.memory: dict[int, dict[int, bytearray]] = {}
+
+        # 0x21 Yerel Kimlik bellek haritası: modül adresi -> {lid: bayt dizisi}
+        # Değerler gerçek Fiesta Mk6 GEM'den okundu (snapshots/01_baslangic.json).
+        self.memory_lid: dict[int, dict[int, bytearray]] = {
+            MODULE_ADDR["BCM"]: {
+                0x01: bytearray([0xCA, 0x0C, 0x06, 0xC1, 0x01]),
+                0x02: bytearray([0xE8, 0xE7, 0xCB, 0x80, 0x6C]),
+                0x03: bytearray([0x98, 0x00, 0x00, 0x00, 0x00]),
+            },
         }
 
         self._unlocked: set[int] = set()        # SecurityAccess açılan modüller
@@ -86,6 +92,26 @@ class VirtualECU:
             if data is None:
                 return bytes([0x7F, 0x22, 0x31])  # requestOutOfRange
             return bytes([0x62, payload[1], payload[2]]) + bytes(data)
+
+        # ---- 0x21 ReadDataByLocalIdentifier ----
+        if svc == 0x21:
+            lid = payload[1]
+            data = self.memory_lid.get(tx_id, {}).get(lid)
+            if data is None:
+                return bytes([0x7F, 0x21, 0x31])  # requestOutOfRange
+            return bytes([0x61, lid]) + bytes(data)
+
+        # ---- 0x3B WriteDataByLocalIdentifier ----
+        if svc == 0x3B:
+            if tx_id not in self._unlocked:
+                return bytes([0x7F, 0x3B, 0x33])  # securityAccessDenied
+            lid = payload[1]
+            store = self.memory_lid.setdefault(tx_id, {})
+            if lid not in store:
+                return bytes([0x7F, 0x3B, 0x31])
+            store[lid] = bytearray(payload[2:])
+            self._log(f"   [SIM] {self._module_name(tx_id)} blok 21{lid:02X} belleğe yazıldı")
+            return bytes([0x7B, lid])
 
         # ---- 0x27 SecurityAccess ----
         if svc == 0x27:
