@@ -269,6 +269,14 @@ def do_disconnect() -> None:
 def write_changes(changes: list[dict]) -> bool:
     """Onaylanan değişiklikleri araca yazar ve geri okuyarak doğrular."""
     uds: UDSClient = st.session_state.uds
+    # Gerçek GEM, yazmadan önce Ford'a özel seed/key ister; o anahtar bu uygulamada yok.
+    # Uydurma anahtar göndermek modülü kilitleyebilir, o yüzden gerçek araçta yazma kapalı.
+    # Simülatörde yazma akışı denenebilir; gerçek araçta ayarları FORScan yazar.
+    if not getattr(uds.transport, "is_simulator", False):
+        msg = "Gerçek araçta yazma kapalı: Ford'un güvenlik anahtarı bu uygulamada yok. Ayarı FORScan ile yazın."
+        log(f"HATA: {msg}")
+        st.error(msg)
+        return False
     new_cfg = cm.apply_changes_to_cfg(st.session_state.cfg, changes)
     svc = {(ch["module"], ch["did"]): ch["feature"].get("service", "22") for ch in changes}
     dids = sorted(svc)
