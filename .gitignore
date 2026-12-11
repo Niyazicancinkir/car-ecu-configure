@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Claude ve editör dosyaları
+.claude/
+.vscode/
+
+# Araca özel çıktılar: yedekler ve anlık görüntüler herkese açık depoya girmez
+car-configure/backups/*
+!car-configure/backups/.gitkeep
+car-configure/snapshots/
+
+# Streamlit gizli ayarları
+.streamlit/secrets.toml

@@ -1,0 +1,57 @@
+{
+ "module": "GEM/BCM 0x726",
+ "vehicle": "Ford Fiesta Mk6 facelift (6S6T)",
+ "bus": "MS-CAN 125 kbps",
+ "note": "FORScan ile tek tek değiştirilip gem_snapshot diff ile doğrulanmış ayar adresleri. read_lid: 0x21 ReadDataByLocalIdentifier bloğu. byte/bit: o blok içindeki konum. 1 = Enabled.",
+ "noise_blocks": ["22D102", "22C134"],
+ "settings": [
+  {
+   "name": "Acil Fren Lambası (acil frende dörtlü yanması)",
+   "read_lid": "0x2102",
+   "byte": 2,
+   "bit": 5,
+   "values": {"0": "Disabled", "1": "Enabled"},
+   "verified": "2026-12-09, önce CB -> sonra EB"
+  },
+  {
+   "name": "Alarm sistemi",
+   "read_lid": "0x2101",
+   "byte": 1,
+   "bit": 7,
+   "values": {"0": "Disabled", "1": "Enabled"},
+   "verified": "2026-12-09, önce 0C -> sonra 8C"
+  },
+  {
+   "name": "Üç-yanıp sönmeli sinyal lambası (konfor sinyali)",
+   "read_lid": "0x2102",
+   "byte": 2,
+   "bit": 3,
+   "values": {"0": "Disabled", "1": "Enabled"},
+   "verified": "2026-12-10, önce EB -> sonra E3"
+  },
+  {
+   "name": "Devirli otomatik kilitleme (hareket edince kilit)",
+   "read_lid": "0x2102",
+   "byte": 2,
+   "bit": 7,
+   "values": {"0": "Disabled", "1": "Enabled"},
+   "verified": "2026-12-10, önce E3 -> sonra 63"
+  },
+  {
+   "name": "Otolamba (otomatik far)",
+   "read_lid": "0x2102",
+   "byte": 3,
+   "bit": 5,
+   "values": {"0": "Disabled", "1": "Enabled"},
+   "verified": "2026-12-10, önce 80 -> sonra A0"
+  },
+  {
+   "name": "Ev Emniyetinde Aydınlatma (eve kadar farlar)",
+   "read_lid": "0x2102",
+   "byte": 3,
+   "bit": 7,
+   "values": {"0": "Disabled", "1": "Enabled"},
+   "verified": "2026-12-10, önce A0 -> sonra 20"
+  }
+ ]
+}
